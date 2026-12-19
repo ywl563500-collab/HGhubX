@@ -1,0 +1,67 @@
+name: Personal Android ARM64
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CI: "true"
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # ubuntu runner 自带 Android SDK，不再用 android-actions/setup-android（它的 license 交互会卡住）
+      - name: 准备 Android SDK / NDK
+        run: |
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          "$SDKM" --install "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "NDK_HOME=$SDK/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          ls "$SDK/ndk"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm tauri android init --ci
+      - run: pnpm tauri android build --apk --split-per-abi --target aarch64
+      - name: Sign and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          ks="$RUNNER_TEMP/local.jks"
+          trap 'rm -f "$ks"' EXIT
+          export SIGN_PASS="$(openssl rand -hex 24)"
+          keytool -genkeypair -keystore "$ks" -storepass:env SIGN_PASS -keypass:env SIGN_PASS -alias local -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Local Build"
+          apk="$(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' -print -quit)"
+          test -s "$apk"
+          signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          "$signer" sign --ks "$ks" --ks-pass env:SIGN_PASS --out HGhubX-arm64.apk "$apk"
+          "$signer" verify --print-certs HGhubX-arm64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HGhubX-arm64
+          path: HGhubX-arm64.apk
+          retention-days: 1
